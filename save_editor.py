@@ -26,6 +26,11 @@ import flet as ft
 
 from item_data import ITEM_NAMES, item_name
 
+try:
+    from pypinyin import lazy_pinyin as _lazy_pinyin
+except Exception:  # 未安装 pypinyin 时仍可启动，仅退回 ID/中文搜索
+    _lazy_pinyin = None
+
 
 # ---------------------------------------------------------------------------
 # 存档编解码
@@ -378,11 +383,105 @@ class FieldBinder:
 
 
 # ---------------------------------------------------------------------------
+# 物品搜索（支持 ID / 中文 / 全拼 / 拼音首字母 / 拼音子序列）
+# ---------------------------------------------------------------------------
+
+_ITEM_SEARCH_INDEX = None
+
+
+def _normalize_search_text(text: str) -> str:
+    return "".join(ch for ch in (text or "").lower() if ch.isalnum())
+
+
+def _is_subsequence(needle: str, haystack: str) -> bool:
+    if not needle or not haystack:
+        return False
+    it = iter(haystack)
+    return all(ch in it for ch in needle)
+
+
+def _get_item_search_index():
+    global _ITEM_SEARCH_INDEX
+    if _ITEM_SEARCH_INDEX is not None:
+        return _ITEM_SEARCH_INDEX
+    entries = []
+    for iid, name in sorted(ITEM_NAMES.items()):
+        full = ""
+        initials = ""
+        if _lazy_pinyin is not None:
+            try:
+                syllables = [s for s in _lazy_pinyin(name, errors="default") if s]
+                full = _normalize_search_text("".join(syllables))
+                initials = "".join(s[0] for s in syllables if s[0].isalnum()).lower()
+            except Exception:
+                full = ""
+                initials = ""
+        entries.append({
+            "id": iid,
+            "name": name,
+            "name_lower": name.lower(),
+            "name_norm": _normalize_search_text(name),
+            "full": full,
+            "initials": initials,
+        })
+    _ITEM_SEARCH_INDEX = entries
+    return entries
+
+
+def search_item_entries(query: str):
+    """按匹配优先级返回 [(item_id, name), ...]。
+    支持：精确/前缀/包含 ID、中文名包含、全拼（caomei）、首字母（cm）、全拼子序列。
+    """
+    raw = (query or "").strip().lower()
+    entries = _get_item_search_index()
+    if not raw:
+        return [(e["id"], e["name"]) for e in entries]
+    q = _normalize_search_text(raw)
+    if not q:
+        return []
+    scored = []
+    for e in entries:
+        iid = str(e["id"])
+        name_lower = e["name_lower"]
+        full = e["full"]
+        initials = e["initials"]
+        if raw == iid:
+            score = 0
+        elif iid.startswith(raw):
+            score = 1
+        elif raw in iid:
+            score = 2
+        elif raw in name_lower:
+            score = 3 if name_lower.startswith(raw) else 4
+        elif q in e["name_norm"]:
+            score = 5 if e["name_norm"].startswith(q) else 6
+        elif full and full == q:
+            score = 7
+        elif full and full.startswith(q):
+            score = 8
+        elif full and q in full:
+            score = 9
+        elif initials and initials == q:
+            score = 10
+        elif initials and initials.startswith(q):
+            score = 11
+        elif initials and q in initials:
+            score = 12
+        elif full and _is_subsequence(q, full):
+            score = 13
+        else:
+            continue
+        scored.append((score, e["id"], e["name"]))
+    scored.sort(key=lambda x: (x[0], x[1]))
+    return [(iid, name) for _score, iid, name in scored]
+
+
+# ---------------------------------------------------------------------------
 # 物品选择对话框
 # ---------------------------------------------------------------------------
 
 class ItemPickerDialog:
-    MAX_DISPLAY = 300
+    MAX_DISPLAY = 600
 
     def __init__(self, page: ft.Page, initial_id, on_pick):
         self.page = page
@@ -392,8 +491,11 @@ class ItemPickerDialog:
         self._query = ""
         self.selected_id = initial_id if initial_id in ITEM_NAMES else None
 
+        hint = "输入物品 ID、中文名、拼音或首字母搜索"
+        if _lazy_pinyin is None:
+            hint = "输入物品 ID 或中文名搜索（未安装 pypinyin，拼音搜索不可用）"
         self.search_field = ft.TextField(
-            hint_text="输入物品 ID 或名称搜索",
+            hint_text=hint,
             prefix_icon=ft.Icons.SEARCH,
             dense=True,
             autofocus=True,
@@ -415,8 +517,8 @@ class ItemPickerDialog:
                 ],
             ),
             content=ft.Container(
-                width=520,
-                height=480,
+                width=760,
+                height=520,
                 content=ft.Column(
                     spacing=8,
                     controls=[
@@ -455,42 +557,55 @@ class ItemPickerDialog:
 
     def _render(self, refresh=True):
         q = self._query.strip().lower()
-        self.filtered = [
-            (iid, name) for iid, name in self.items
-            if not q or q in str(iid) or q in name.lower()
-        ]
+        # 展示顺序固定按物品序号（ID）从小到大；双列按 左→右、下一行 左→右 排列
+        self.filtered = sorted(search_item_entries(self._query), key=lambda item: item[0])
         valid_ids = {iid for iid, _ in self.filtered}
         if self.selected_id not in valid_ids:
             self.selected_id = self.filtered[0][0] if self.filtered else None
 
-        rows = []
-        for iid, name in self.filtered[:self.MAX_DISPLAY]:
+        def make_cell(iid, name):
             selected = (iid == self.selected_id)
+            return ft.Container(
+                expand=True,
+                padding=ft.Padding.symmetric(horizontal=8, vertical=5),
+                border_radius=6,
+                bgcolor=ft.Colors.SECONDARY_CONTAINER if selected else None,
+                on_click=lambda e, i=iid: self._select(i),
+                content=ft.Row(
+                    spacing=8,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[
+                        ft.Text(
+                            f"{iid}",
+                            width=66,
+                            size=13,
+                            font_family="Menlo",
+                            color=ft.Colors.PRIMARY if selected else ft.Colors.ON_SURFACE_VARIANT,
+                        ),
+                        ft.Text(
+                            name,
+                            expand=True,
+                            size=13,
+                            weight=ft.FontWeight.W_600 if selected else ft.FontWeight.NORMAL,
+                            no_wrap=True,
+                            overflow=ft.TextOverflow.ELLIPSIS,
+                        ),
+                    ],
+                ),
+            )
+
+        rows = []
+        visible_items = self.filtered[:self.MAX_DISPLAY]
+        for pos in range(0, len(visible_items), 2):
+            pair = visible_items[pos:pos + 2]
+            cells = [make_cell(iid, name) for iid, name in pair]
+            if len(cells) == 1:
+                cells.append(ft.Container(expand=True))
             rows.append(
-                ft.Container(
-                    padding=ft.Padding.symmetric(horizontal=8, vertical=6),
-                    border_radius=6,
-                    bgcolor=ft.Colors.SECONDARY_CONTAINER if selected else None,
-                    on_click=lambda e, i=iid: self._select(i),
-                    content=ft.Row(
-                        spacing=8,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        controls=[
-                            ft.Text(
-                                f"{iid}",
-                                width=72,
-                                size=13,
-                                font_family="Menlo",
-                                color=ft.Colors.PRIMARY if selected else ft.Colors.ON_SURFACE_VARIANT,
-                            ),
-                            ft.Text(
-                                name,
-                                expand=True,
-                                size=13,
-                                weight=ft.FontWeight.W_600 if selected else ft.FontWeight.NORMAL,
-                            ),
-                        ],
-                    ),
+                ft.Row(
+                    spacing=4,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=cells,
                 )
             )
         if not rows:
@@ -539,6 +654,7 @@ class ItemListEditor(FieldBinder):
         self.show_empty = bool(show_empty_default)
         self.selected_idx = None
         self.row_controls = {}
+        self.checked = set()
         self._query = ""
         self._build()
         self.refresh_tree()
@@ -568,6 +684,12 @@ class ItemListEditor(FieldBinder):
             controls=[self.header_label, ft.Container(expand=True), self.show_empty_cb],
         )
 
+        self.select_all_cb = ft.Checkbox(
+            value=False,
+            width=32,
+            tooltip="全选当前列表中有内容的物品",
+            on_change=self._on_select_all_change,
+        )
         header_row = ft.Container(
             padding=ft.Padding.symmetric(horizontal=8, vertical=6),
             bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
@@ -575,6 +697,7 @@ class ItemListEditor(FieldBinder):
                 spacing=8,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 controls=[
+                    ft.Container(width=32, alignment=ft.Alignment.CENTER, content=self.select_all_cb),
                     self._col_header("槽位", width=self.COL_IDX),
                     self._col_header("物品ID", width=self.COL_ID),
                     self._col_header("名称", expand=True),
@@ -636,17 +759,38 @@ class ItemListEditor(FieldBinder):
                 self.bind_field("fresh", "新鲜度", "0", width=90),
                 self.bind_field("wrap", "包装", "0", width=90),
                 ft.TextButton(content="数量设 99", on_click=self._set_stack_99),
+                ft.TextButton(content="品质设 100", on_click=self._set_quality_100),
+                ft.TextButton(content="新鲜度设 100", on_click=self._set_fresh_100),
+                ft.TextButton(content="新鲜度设 -1", on_click=self._set_fresh_neg1),
                 ft.OutlinedButton(content="放入第一个空槽", icon=ft.Icons.ADD, on_click=self._put_first_empty),
+            ],
+        )
+        batch_row = ft.Row(
+            wrap=True,
+            spacing=8,
+            run_spacing=8,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                ft.Text("批量设置勾选物品：", size=12, weight=ft.FontWeight.W_600, color=ft.Colors.PRIMARY),
+                self.bind_field("batch_stack", "数量", "99", width=90),
+                self.bind_field("batch_fresh", "新鲜度（默认 -1）", "-1", width=135),
+                self.bind_field("batch_quality", "品质", "100", width=90),
+                ft.FilledTonalButton(content="应用到勾选物品", icon=ft.Icons.CHECKLIST, on_click=self._apply_batch),
+                ft.TextButton(content="清除勾选", on_click=self._clear_checks),
             ],
         )
         form = ft.Container(
             padding=12,
             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
             border_radius=8,
-            content=ft.Column(spacing=8, controls=[self.cur_label, row1, row2]),
+            content=ft.Column(
+                spacing=8,
+                controls=[self.cur_label, row1, row2, ft.Divider(height=1, thickness=1, color=ft.Colors.OUTLINE_VARIANT), batch_row],
+            ),
         )
         hint = ft.Text(
-            "提示：物品ID 或数量设为 0 并应用即清空该格；空槽位需勾选“显示空槽位”后才能选中查看。",
+            "提示：物品ID 或数量设为 0 并应用即清空该格；空槽位需勾选“显示空槽位”后才能选中查看。"
+            "列表左侧勾选后可批量设置数量/品质/新鲜度，“全选”只选择当前有内容的物品。",
             size=12,
             color=ft.Colors.ON_SURFACE_VARIANT,
         )
@@ -678,6 +822,18 @@ class ItemListEditor(FieldBinder):
         self.set_field_value("stack", "99")
         self.page.update()
 
+    def _set_quality_100(self, event=None):
+        self.set_field_value("quality", "100")
+        self.page.update()
+
+    def _set_fresh_100(self, event=None):
+        self.set_field_value("fresh", "100")
+        self.page.update()
+
+    def _set_fresh_neg1(self, event=None):
+        self.set_field_value("fresh", "-1")
+        self.page.update()
+
     # ---------- 列表渲染 ----------
     def _visible_indices(self):
         for i, it in enumerate(self.items):
@@ -688,6 +844,11 @@ class ItemListEditor(FieldBinder):
 
     def _make_row(self, i, it):
         iid = int(it.get("ItemId", 0) or 0)
+        check_cb = ft.Checkbox(
+            value=(i in self.checked),
+            width=32,
+            on_change=lambda e, idx=i: self._on_row_check(idx, e),
+        )
         idx_txt = ft.Text(str(i), width=self.COL_IDX, size=13, color=ft.Colors.ON_SURFACE_VARIANT)
         id_txt = ft.Text(str(iid), width=self.COL_ID, size=13, font_family="Menlo")
         name_txt = ft.Text(
@@ -710,11 +871,15 @@ class ItemListEditor(FieldBinder):
             content=ft.Row(
                 spacing=8,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                controls=[idx_txt, id_txt, name_txt, stack_txt, quality_txt, fresh_txt, wrap_txt],
+                controls=[
+                    ft.Container(width=32, alignment=ft.Alignment.CENTER, content=check_cb),
+                    idx_txt, id_txt, name_txt, stack_txt, quality_txt, fresh_txt, wrap_txt,
+                ],
             ),
         )
         self.row_controls[i] = {
             "row": row,
+            "check": check_cb,
             "id": id_txt,
             "name": name_txt,
             "stack": stack_txt,
@@ -725,6 +890,12 @@ class ItemListEditor(FieldBinder):
         return row
 
     def _rebuild_rows(self):
+        self.checked = {
+            i for i in self.checked
+            if 0 <= i < len(self.items)
+            and isinstance(self.items[i], dict)
+            and int(self.items[i].get("ItemId", 0) or 0) != 0
+        }
         self.row_controls = {}
         rows = []
         for i in self._visible_indices():
@@ -732,6 +903,7 @@ class ItemListEditor(FieldBinder):
             if isinstance(it, dict):
                 rows.append(self._make_row(i, it))
         self.list_view.controls = rows
+        self._sync_select_all()
 
     def _update_row_visual(self, i):
         refs = self.row_controls.get(i)
@@ -751,7 +923,9 @@ class ItemListEditor(FieldBinder):
             1 for it in self.items
             if isinstance(it, dict) and int(it.get("ItemId", 0) or 0) != 0
         )
-        self.header_label.value = f"{self.title_text}（共 {len(self.items)} 格，有物品 {nonempty} 格）"
+        checked_n = len(self.checked)
+        checked_part = f"，已勾选 {checked_n} 格" if checked_n else ""
+        self.header_label.value = f"{self.title_text}（共 {len(self.items)} 格，有物品 {nonempty} 格{checked_part}）"
         if self.tab is not None:
             self.tab.label = f"{self.tab_name} ({nonempty}/{len(self.items)})"
 
@@ -790,6 +964,88 @@ class ItemListEditor(FieldBinder):
         self.show_empty = _event_bool(event)
         self.refresh_tree()
         self.page.update()
+
+    def _visible_nonempty(self):
+        return [
+            i for i in self._visible_indices()
+            if isinstance(self.items[i], dict) and int(self.items[i].get("ItemId", 0) or 0) != 0
+        ]
+
+    def _sync_select_all(self):
+        if not hasattr(self, "select_all_cb"):
+            return
+        candidates = set(self._visible_nonempty())
+        self.select_all_cb.value = bool(candidates) and candidates.issubset(self.checked)
+
+    def _on_select_all_change(self, event):
+        checked = _event_bool(event)
+        if checked:
+            self.checked = set(self._visible_nonempty())
+        else:
+            self.checked.clear()
+        for i, refs in self.row_controls.items():
+            refs["check"].value = i in self.checked
+        self._sync_select_all()
+        self._update_counts()
+        self.page.update()
+
+    def _on_row_check(self, idx, event):
+        if _event_bool(event):
+            self.checked.add(idx)
+        else:
+            self.checked.discard(idx)
+        self._sync_select_all()
+        self._update_counts()
+        self.page.update()
+
+    def _clear_checks(self, event=None):
+        self.checked.clear()
+        for refs in self.row_controls.values():
+            refs["check"].value = False
+        self._sync_select_all()
+        self._update_counts()
+        self.page.update()
+
+    def _apply_batch(self, event=None):
+        try:
+            stack = _parse_value(self.field_value("batch_stack"), "int", "批量数量")
+            fresh = _parse_value(self.field_value("batch_fresh"), "int", "批量新鲜度")
+            quality = _parse_value(self.field_value("batch_quality"), "int", "批量品质")
+        except ValueError as exc:
+            self.app.show_message("输入错误", str(exc), error=True)
+            return
+        if stack <= 0:
+            self.app.show_message("输入错误", "批量数量必须大于 0", error=True)
+            return
+        if quality < 0:
+            self.app.show_message("输入错误", "批量品质不能为负数", error=True)
+            return
+        targets = [
+            i for i in sorted(self.checked)
+            if 0 <= i < len(self.items)
+            and isinstance(self.items[i], dict)
+            and int(self.items[i].get("ItemId", 0) or 0) != 0
+        ]
+        if not targets:
+            self.app.show_message("提示", "请先勾选至少一个含物品的槽位")
+            return
+        for i in targets:
+            it = self.items[i]
+            for k, v in EMPTY_ITEM.items():
+                it.setdefault(k, v)
+            it["Stack"] = stack
+            it["QualityValue"] = quality
+            it["FreshnessValue"] = fresh
+        self.checked.clear()
+        self._rebuild_rows()
+        if self.selected_idx is not None and 0 <= self.selected_idx < len(self.items):
+            self._load_item_into_form(self.selected_idx)
+        self._update_counts()
+        self.page.update()
+        self.app.set_status(
+            f"{self.filename}: 已批量修改 {len(targets)} 个物品"
+            f"（数量 {stack} / 新鲜度 {fresh} / 品质 {quality}，尚未保存到磁盘）"
+        )
 
     # ---------- 表单解析与写入 ----------
     def _parse_form(self):
@@ -850,6 +1106,8 @@ class ItemListEditor(FieldBinder):
             self.app.show_message("输入错误", str(exc), error=True)
             return
         cleared = self._write_item(idx, parsed)
+        if cleared:
+            self.checked.discard(idx)
         if cleared and not self.show_empty:
             self.selected_idx = None
             self._rebuild_rows()
@@ -869,6 +1127,7 @@ class ItemListEditor(FieldBinder):
             return
         idx = self.selected_idx
         self.items[idx].update(EMPTY_ITEM)
+        self.checked.discard(idx)
         if not self.show_empty:
             self.selected_idx = None
             self._rebuild_rows()
@@ -3023,6 +3282,150 @@ class ShopEditor(FieldBinder):
 
 
 # ---------------------------------------------------------------------------
+# 小矮人精灵（CoroMissionData.MissionExp）
+# ---------------------------------------------------------------------------
+
+class NatureSpriteEditor(FieldBinder):
+    SPRITES = [
+        (1, "Ivy · 卡卡波乐", "采集物（石头 / 木材 / 矿石 / 野花 / 药草等）", ft.Colors.PURPLE),
+        (2, "Finley · 奇奇波乐", "鱼类（全部鱼类）", ft.Colors.BLUE),
+        (3, "Penny · 可可波乐", "昆虫与小动物（虫子 / 青蛙等）", ft.Colors.RED),
+        (4, "Honey · 库库波乐", "蜂蜜与巢蜜", ft.Colors.AMBER),
+        (5, "Webby · 凯凯波乐", "蘑菇（全部菇类）", ft.Colors.GREEN),
+    ]
+
+    def __init__(self, app, filename, user):
+        self._init_binder()
+        self.app = app
+        self.page = app.page
+        self.filename = filename
+        self.user = user if isinstance(user, dict) else {}
+        data = self.user.get("CoroMissionData")
+        self.data = data if isinstance(data, dict) else {}
+        exp = self.data.get("MissionExp")
+        self.mission_exp = exp if isinstance(exp, list) else []
+        bonus_lists = self.data.get("BonusItemLists")
+        self.bonus_lists = bonus_lists if isinstance(bonus_lists, list) else []
+        self.bindings = []
+        self._build()
+
+    def _bonus_text(self, idx):
+        if not (0 <= idx < len(self.bonus_lists)):
+            return "加成道具：无数据"
+        entry = self.bonus_lists[idx]
+        if not isinstance(entry, dict):
+            return "加成道具：无数据"
+        ids = entry.get("BonusItems")
+        if not isinstance(ids, list) or not any(ids):
+            return "加成道具：无"
+        names = []
+        for iid in ids:
+            try:
+                iid = int(iid)
+            except Exception:
+                continue
+            if iid:
+                names.append(f"{item_name(iid)} ({iid})")
+        return "当前加成道具：" + ("、".join(names) if names else "无")
+
+    def _build(self):
+        top_bar = ft.Row(
+            spacing=10,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                ft.Icon(ft.Icons.AUTO_AWESOME, color=ft.Colors.PRIMARY, size=20),
+                ft.Text("小矮人精灵", size=16, weight=ft.FontWeight.BOLD),
+                ft.Text(
+                    "五位小矮人精灵的等级/经验进度 (CoroMissionData.MissionExp)",
+                    size=13,
+                    color=ft.Colors.ON_SURFACE_VARIANT,
+                ),
+            ],
+        )
+
+        cards = []
+        if self.mission_exp:
+            for idx, en_name, category, color in self.SPRITES:
+                current = self.mission_exp[idx] if idx < len(self.mission_exp) else 0
+                key = f"coro.exp.{idx}"
+                tf = self.bind_field(key, "经验 / 等级进度 MissionExp", current, width=230)
+                self.bindings.append((idx, key, f"{en_name} MissionExp"))
+                card = _selectable_panel(
+                    ft.Row(
+                        spacing=12,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Icon(ft.Icons.AUTO_AWESOME, color=color, size=26),
+                            ft.Column(
+                                expand=True,
+                                spacing=3,
+                                controls=[
+                                    ft.Text(f"{en_name}　[{idx}]", size=14, weight=ft.FontWeight.W_600),
+                                    ft.Text(f"捐赠分类：{category}", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+                                    ft.Text(self._bonus_text(idx), size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+                                ],
+                            ),
+                            tf,
+                        ],
+                    ),
+                    padding=12,
+                )
+                cards.append(card)
+        else:
+            cards.append(ft.Text("当前存档没有 CoroMissionData.MissionExp 数据", size=12, color=ft.Colors.ON_SURFACE_VARIANT))
+
+        # 高级：索引 0 原始字段
+        advanced_controls = []
+        if self.mission_exp:
+            raw_tf = self.bind_field("coro.exp.0", "MissionExp[0]（系统/保留，通常为 0）", self.mission_exp[0], width=230)
+            self.bindings.append((0, "coro.exp.0", "MissionExp[0]"))
+            advanced_controls.append(wrap_row([raw_tf]))
+            advanced_controls.append(ft.Text(
+                "JSON 数组共 " + str(len(self.mission_exp)) + " 项：索引 0 通常为 0，索引 1~5 对应五位小矮人。",
+                size=12,
+                color=ft.Colors.ON_SURFACE_VARIANT,
+            ))
+        adv_tile = ft.ExpansionTile(
+            title=ft.Text("高级：原始 MissionExp 数组说明", weight=ft.FontWeight.W_600, size=14),
+            subtitle=ft.Text("查看索引 0 与数组长度；一般无需修改", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+            leading=ft.Icon(ft.Icons.TUNE, size=18, color=ft.Colors.PRIMARY),
+            controls=[ft.Container(padding=10, content=ft.Column(spacing=8, controls=advanced_controls or [
+                ft.Text("无 MissionExp 数据", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+            ]))],
+        )
+
+        hint = _hint_card(
+            "存档 JSON 中该数值保存在 CoroMissionData.MissionExp；游戏内的精灵等级由进度换算，"
+            "数值越高等级越高（最高 Lv.50 / ☆7 品质）。修改后点击顶部“保存修改”，"
+            "建议先备份并进游戏确认等级变化。加成道具会随等级/季节变化，本页仅展示。"
+        )
+
+        body = ft.Column(
+            expand=True,
+            scroll=ft.ScrollMode.AUTO,
+            spacing=12,
+            controls=[
+                top_bar,
+                hint,
+                section("精灵等级进度（索引 1~5）", cards, icon=ft.Icons.AUTO_AWESOME),
+                adv_tile,
+            ],
+        )
+        self.view = ft.Container(expand=True, padding=12, content=body)
+
+    def collect(self):
+        if not self.mission_exp:
+            return
+        for idx, key, label in self.bindings:
+            val = _parse_value(self.field_value(key), "int", f"{self.filename} {label}")
+            if val < 0:
+                raise ValueError(f"“{label}” 不能为负数")
+            if idx < len(self.mission_exp):
+                self.mission_exp[idx] = val
+        self.data["MissionExp"] = self.mission_exp
+
+
+# ---------------------------------------------------------------------------
 # 田地与作物编辑器（FieldSaveDatas 内的 Crop/Ridge 对象 JSON）
 # ---------------------------------------------------------------------------
 
@@ -3712,6 +4115,1232 @@ class FieldDataEditor(FieldBinder):
 
 
 # ---------------------------------------------------------------------------
+# 工具强化编辑器（ToolSaveDatas）
+# ---------------------------------------------------------------------------
+
+class ToolEditor(FieldBinder):
+    TOOLTYPE_NAMES = {
+        1: "斧头",
+        2: "镰刀",
+        5: "鱼竿",
+        6: "锄头",
+        7: "洒水壶",
+        10: "挤奶器",
+        12: "剃毛剪",
+        13: "毛刷",
+    }
+
+    def __init__(self, app, filename, user):
+        self._init_binder()
+        self.app = app
+        self.page = app.page
+        self.filename = filename
+        self.user = user if isinstance(user, dict) else {}
+        self.records = []
+        self._tool_by_index = {}
+        self._build()
+        for rec in self.records:
+            self._refresh_name(rec)
+
+    def _build(self):
+        top_bar = ft.Row(
+            spacing=10,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                ft.Icon(ft.Icons.BUILD, color=ft.Colors.PRIMARY, size=20),
+                ft.Text("工具升级", size=16, weight=ft.FontWeight.BOLD),
+                ft.Text("ToolSaveDatas 中的工具 Id / Level", size=13, color=ft.Colors.ON_SURFACE_VARIANT),
+            ],
+        )
+        hint = _hint_card(
+            "ToolSaveDatas 的 SaveData 与田地数据使用同一套编码（MT19937 + raw deflate JSON）。"
+            "解码后字段为 Id（工具物品ID）、ToolType（工具类型）、Level（工具强化等级，与 Id 对应）。"
+            "修改后点击顶部“保存修改”写盘；建议先备份。"
+        )
+
+        cards = []
+        raw_list = self.user.get("ToolSaveDatas")
+        if isinstance(raw_list, list):
+            for idx, td in enumerate(raw_list):
+                if not isinstance(td, dict):
+                    continue
+                tt = td.get("ToolType", 0)
+                try:
+                    obj = decode_field_blob(td.get("SaveData", []))
+                except Exception as exc:
+                    self.app.show_message("工具数据解析失败", f"第 {idx + 1} 项 ToolType={tt}：{exc}", error=True)
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                rec = {
+                    "idx": idx,
+                    "td": td,
+                    "obj": obj,
+                    "orig": canonical_json(obj),
+                    "tool_type": tt,
+                    "type_name": self.TOOLTYPE_NAMES.get(tt, f"ToolType {tt}"),
+                    "keys": {},
+                }
+                id_key = f"tool.{idx}.Id"
+                level_key = f"tool.{idx}.Level"
+                rec["keys"]["Id"] = id_key
+                rec["keys"]["Level"] = level_key
+                id_tf = self.bind_field(id_key, "Id 工具物品ID", obj.get("Id", 0), width=150)
+                level_tf = self.bind_field(level_key, "Level 强化等级", obj.get("Level", 0), width=140)
+                name_label = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+                rec["name_label"] = name_label
+                rec["id_tf"] = id_tf
+                rec["level_tf"] = level_tf
+                self.records.append(rec)
+                self._tool_by_index[idx] = rec
+                cards.append(ft.Container(
+                    width=390,
+                    padding=12,
+                    border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+                    border_radius=10,
+                    bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+                    content=ft.Column(
+                        spacing=8,
+                        controls=[
+                            ft.Row(
+                                spacing=8,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                controls=[
+                                    ft.Icon(ft.Icons.CONSTRUCTION, color=ft.Colors.PRIMARY, size=22),
+                                    ft.Column(
+                                        spacing=0,
+                                        controls=[
+                                            ft.Text(f"#{idx + 1}  ToolType {tt} · {rec['type_name']}", size=13, weight=ft.FontWeight.W_600),
+                                            name_label,
+                                        ],
+                                    ),
+                                ],
+                            ),
+                            wrap_row([id_tf, level_tf]),
+                        ],
+                    ),
+                ))
+
+        if not cards:
+            cards = [ft.Text("当前存档没有可解析的 ToolSaveDatas 数据", size=12, color=ft.Colors.ON_SURFACE_VARIANT)]
+
+        body = ft.Column(
+            expand=True,
+            scroll=ft.ScrollMode.AUTO,
+            spacing=12,
+            controls=[
+                top_bar,
+                hint,
+                section("工具配置与强化等级", [wrap_row(cards)], icon=ft.Icons.BUILD),
+            ],
+        )
+        self.view = ft.Container(expand=True, padding=12, content=body)
+
+    def _refresh_name(self, rec):
+        raw = self.field_value(rec["keys"]["Id"])
+        try:
+            iid = int((raw or "").strip())
+        except Exception:
+            iid = 0
+        name = item_name(iid) if iid else "（空）"
+        rec["name_label"].value = f"当前工具：{name}"
+        try:
+            rec["name_label"].update()
+        except Exception:
+            pass
+
+    def _after_field_change(self, key):
+        if key.startswith("tool.") and key.endswith(".Id"):
+            try:
+                idx = int(key.split(".")[1])
+            except Exception:
+                return
+            rec = self._tool_by_index.get(idx)
+            if rec is not None:
+                self._refresh_name(rec)
+
+    def collect(self):
+        for rec in self.records:
+            obj = rec["obj"]
+            id_key = rec["keys"]["Id"]
+            level_key = rec["keys"]["Level"]
+            iid = _parse_value(self.field_value(id_key), "int", f"{self.filename} 工具#{rec['idx'] + 1} Id")
+            level = _parse_value(self.field_value(level_key), "int", f"{self.filename} 工具#{rec['idx'] + 1} Level")
+            if iid <= 0:
+                raise ValueError(f"工具#{rec['idx'] + 1} 的 Id 必须大于 0")
+            if level < 0:
+                raise ValueError(f"工具#{rec['idx'] + 1} 的 Level 不能为负数")
+            obj["Id"] = iid
+            obj["Level"] = level
+            obj.setdefault("ToolType", rec["tool_type"])
+            if canonical_json(obj) != rec["orig"]:
+                rec["td"]["SaveData"] = encode_field_blob(obj)
+                rec["orig"] = canonical_json(obj)
+
+
+# ---------------------------------------------------------------------------
+# 畜舍与可骑乘动物（FarmAnimalData.Barns / RideableAnimalData）
+# ---------------------------------------------------------------------------
+
+class FacilityEditor(FieldBinder):
+    RIDE_LABELS = {
+        "FriendPoint": "亲密度 FriendPoint",
+        "TrainingPoint": "训练点数 TrainingPoint",
+        "HappyPoint": "心情 HappyPoint",
+        "HealthPoint": "健康度 HealthPoint",
+        "GrowUpDays": "成长天数 GrowUpDays",
+        "FriendShipPoint": "好感度 FriendShipPoint",
+    }
+
+    def __init__(self, app, filename, user):
+        self._init_binder()
+        self.app = app
+        self.page = app.page
+        self.filename = filename
+        self.user = user if isinstance(user, dict) else {}
+        farm = self.user.get("FarmAnimalData")
+        self.farm = farm if isinstance(farm, dict) else {}
+        barns = self.farm.get("Barns")
+        self.barns = barns if isinstance(barns, list) else []
+        ride = self.user.get("RideableAnimalData")
+        self.ride = ride if isinstance(ride, dict) else {}
+        params = self.ride.get("Parameters")
+        self.ride_params = params if isinstance(params, list) else []
+        self.records = []
+        self.barn_rows = {}
+        self.barn_selected = None
+        self.ride_bindings = []
+        self.ride_checkboxes = {}
+        self._build()
+        self._rebuild_barn_rows()
+        if self.records:
+            self._select_barn_idx(0, refresh=False)
+        self._refresh_ride_names()
+
+    def _build(self):
+        top_bar = ft.Row(
+            spacing=10,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                ft.Icon(ft.Icons.HOME_WORK, color=ft.Colors.PRIMARY, size=20),
+                ft.Text("畜舍与马匹", size=16, weight=ft.FontWeight.BOLD),
+                ft.Text(
+                    f"FarmAnimalData.Barns 共 {len(self.barns)} 座 · RideableAnimalData 参数 {len(self.ride_params)} 条",
+                    size=13,
+                    color=ft.Colors.ON_SURFACE_VARIANT,
+                ),
+            ],
+        )
+        hint = _hint_card(
+            "畜舍可编辑饲料槽数量、自动喂食/早晚喂食状态，以及产品容器中的物品ID/数量/品质。"
+            "马匹数据（RideableAnimalData.Parameters）会在存档存在参数时显示，可编辑其中的数值与布尔字段。"
+        )
+
+        # ---------- 畜舍：左侧列表 + 右侧详情 ----------
+        barn_panels = []
+        barn_rows_controls = []
+        for bi, barn in enumerate(self.barns):
+            if not isinstance(barn, dict):
+                continue
+            rec = {
+                "bi": bi,
+                "obj": barn,
+                "feed": [],
+                "eggs": [],
+                "bools": [],
+            }
+            # 饲料槽
+            feed_controls = []
+            feed_boxes = barn.get("FeedBoxContainers")
+            if isinstance(feed_boxes, list):
+                for ci, box in enumerate(feed_boxes):
+                    if not isinstance(box, dict):
+                        continue
+                    fk = f"barn.{bi}.feed.{ci}"
+                    tf = self.bind_field(fk, "FeedCount", box.get("FeedCount", 0), width=110)
+                    rec["feed"].append((box, fk))
+                    feed_controls.append(ft.Container(
+                        width=155,
+                        padding=8,
+                        border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+                        border_radius=8,
+                        bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+                        content=ft.Column(
+                            spacing=4,
+                            controls=[
+                                ft.Text(f"饲料槽 #{ci + 1}（Category {box.get('Category', 0)}）", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+                                tf,
+                            ],
+                        ),
+                    ))
+            if not feed_controls:
+                feed_controls = [ft.Text("该畜舍没有饲料槽数据", size=12, color=ft.Colors.ON_SURFACE_VARIANT)]
+
+            # 自动喂食 / 喂食执行状态
+            bool_controls = []
+            for field, label in (
+                ("ExistAutoFeeding", "已开启自动喂食 ExistAutoFeeding"),
+                ("ExecutedMorningFeed", "早间已喂 ExecutedMorningFeed"),
+                ("ExecutedNigheFeed", "晚间已喂 ExecutedNigheFeed"),
+            ):
+                fk = f"barn.{bi}.{field}"
+                cb = self.bind_checkbox(fk, label, barn.get(field, False))
+                rec["bools"].append((barn, field, fk, cb))
+                bool_controls.append(cb)
+
+            # 产品容器（蛋/副产品）
+            egg_rows = []
+            eggs = barn.get("ProductEggContainers")
+            if isinstance(eggs, list):
+                for ei, egg in enumerate(eggs):
+                    if not isinstance(egg, dict):
+                        continue
+                    specs = {}
+                    for field, label, width in (
+                        ("ItemId", "ItemId", 120),
+                        ("Count", "Count", 85),
+                        ("Quality", "Quality", 85),
+                    ):
+                        fk = f"barn.{bi}.egg.{ei}.{field}"
+                        specs[field] = fk
+                        if field == "ItemId":
+                            tf = self.bind_field(fk, label, egg.get(field, 0), width=width)
+                        else:
+                            tf = self.bind_field(fk, label, egg.get(field, 0), width=width)
+                        egg_rows.append((ei, field, tf))
+                    rec["eggs"].append((egg, specs))
+            egg_controls = []
+            if egg_rows:
+                grouped = {}
+                for ei, field, tf in egg_rows:
+                    grouped.setdefault(ei, []).append(tf)
+                for ei in sorted(grouped):
+                    egg_controls.append(ft.Row(
+                        wrap=True,
+                        spacing=6,
+                        run_spacing=6,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Text(f"产品槽 #{ei + 1}", width=82, size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+                            *grouped[ei],
+                        ],
+                    ))
+            else:
+                egg_controls = [ft.Text("没有产品容器", size=12, color=ft.Colors.ON_SURFACE_VARIANT)]
+
+            rec["dirty_text"] = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+            rec["apply_btn"] = ft.FilledButton(
+                content="应用修改",
+                icon=ft.Icons.CHECK,
+                on_click=lambda e, r=rec: self._apply_barn_safe(r),
+            )
+            rec["revert_btn"] = ft.OutlinedButton(
+                content="还原输入",
+                icon=ft.Icons.UNDO,
+                on_click=lambda e, r=rec: self._revert_barn(r),
+            )
+            rec["panel"] = ft.Column(
+                visible=False,
+                spacing=10,
+                controls=[
+                    ft.Column(
+                        spacing=2,
+                        controls=[
+                            ft.Text(f"畜舍 #{bi + 1} · FacilityId {barn.get('FacilityId', 0)}", size=15, weight=ft.FontWeight.BOLD),
+                            ft.Text(
+                                f"FieldId {barn.get('FieldId', 0)} · Guid {barn.get('Guid', '')}",
+                                size=11,
+                                color=ft.Colors.ON_SURFACE_VARIANT,
+                            ),
+                        ],
+                    ),
+                    ft.Container(
+                        padding=10,
+                        border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+                        border_radius=8,
+                        content=ft.Column(
+                            spacing=8,
+                            controls=[
+                                ft.Text("饲料与喂食状态", size=13, weight=ft.FontWeight.W_600),
+                                wrap_row(feed_controls),
+                                wrap_row(bool_controls),
+                            ],
+                        ),
+                    ),
+                    ft.ExpansionTile(
+                        title=ft.Text("产品容器 (ProductEggContainers)", weight=ft.FontWeight.W_600, size=13),
+                        subtitle=ft.Text("可编辑每格产出的 ItemId / Count / Quality", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+                        leading=ft.Icon(ft.Icons.EGG_ALT, size=18, color=ft.Colors.PRIMARY),
+                        controls=[ft.Container(padding=8, content=ft.Column(spacing=8, controls=egg_controls))],
+                    ),
+                    wrap_row([rec["apply_btn"], rec["revert_btn"], rec["dirty_text"]]),
+                ],
+            )
+            barn_panels.append(rec["panel"])
+            self.records.append(rec)
+
+            # 左侧列表行
+            fac_txt = ft.Text(str(barn.get("FacilityId", 0)), width=90, size=13, font_family="Menlo")
+            field_txt = ft.Text(str(barn.get("FieldId", 0)), width=68, size=13)
+            animal_txt = ft.Text(str(self._barn_animal_count(barn)), width=65, size=13, text_align=ft.TextAlign.RIGHT)
+            feed_txt = ft.Text(str(self._barn_feed_total(barn)), width=75, size=13, text_align=ft.TextAlign.RIGHT)
+            row = ft.Container(
+                data=bi,
+                padding=ft.Padding.symmetric(horizontal=8, vertical=6),
+                border_radius=6,
+                on_click=self._on_barn_row_click,
+                content=ft.Row(
+                    spacing=8,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[
+                        ft.Text(f"#{bi + 1}", width=36, size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+                        fac_txt, field_txt, animal_txt, feed_txt,
+                    ],
+                ),
+            )
+            rec["row_refs"] = {"row": row, "animal": animal_txt, "feed": feed_txt}
+            self.barn_rows[bi] = rec["row_refs"]
+            barn_rows_controls.append(row)
+
+        if self.records:
+            header = ft.Container(
+                padding=ft.Padding.symmetric(horizontal=8, vertical=6),
+                bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+                content=ft.Row(
+                    spacing=8,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[
+                        ft.Text("#", width=36, size=12, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT),
+                        ft.Text("FacilityId", width=90, size=12, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT),
+                        ft.Text("区域", width=68, size=12, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT),
+                        ft.Text("动物", width=65, size=12, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT, text_align=ft.TextAlign.RIGHT),
+                        ft.Text("饲料合计", width=75, size=12, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT, text_align=ft.TextAlign.RIGHT),
+                    ],
+                ),
+            )
+            left = ft.Container(
+                width=360,
+                border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+                border_radius=8,
+                clip_behavior=ft.ClipBehavior.HARD_EDGE,
+                content=ft.Column(
+                    spacing=0,
+                    controls=[
+                        header,
+                        ft.Divider(height=1, thickness=1, color=ft.Colors.OUTLINE_VARIANT),
+                        ft.Column(spacing=2, controls=barn_rows_controls),
+                    ],
+                ),
+            )
+            self.barn_placeholder = _empty_placeholder(
+                ft.Icons.HOME_WORK,
+                "从左侧选择一座畜舍",
+                "选中后可编辑饲料槽数量、喂食状态与产品容器。",
+            )
+            right = ft.Container(
+                expand=True,
+                content=ft.Column(
+                    spacing=10,
+                    controls=[self.barn_placeholder, *barn_panels],
+                ),
+            )
+            barn_main = ft.Row(
+                spacing=12,
+                vertical_alignment=ft.CrossAxisAlignment.START,
+                controls=[left, right],
+            )
+            barn_controls = [barn_main]
+        else:
+            self.barn_placeholder = None
+            barn_controls = [_empty_placeholder(
+                ft.Icons.HOME_WORK,
+                "当前存档没有畜舍数据",
+                "建造畜舍后这里会列出可编辑的畜舍与饲料槽。",
+            )]
+        barn_box = section("畜舍 (FarmAnimalData.Barns)", barn_controls, icon=ft.Icons.HOME_WORK)
+
+        # ---------- 可骑乘动物（马匹） ----------
+        ride_controls = []
+        if self.ride_params:
+            domesticated = self.ride.get("DomesticatedList")
+            if isinstance(domesticated, list) and domesticated:
+                ride_controls.append(ft.Text(
+                    f"DomesticatedList 共 {len(domesticated)} 项（只读）；以下为 Parameters 中的可编辑标量字段。",
+                    size=12,
+                    color=ft.Colors.ON_SURFACE_VARIANT,
+                ))
+            for pi, p in enumerate(self.ride_params):
+                if not isinstance(p, dict):
+                    continue
+                controls = []
+                for key, val in p.items():
+                    if key in ("Guid",) or key.endswith("Guid"):
+                        continue
+                    fk = f"ride.{pi}.{key}"
+                    label = self.RIDE_LABELS.get(key, key)
+                    if isinstance(val, bool):
+                        cb = self.bind_checkbox(fk, label, val)
+                        self.ride_checkboxes[fk] = cb
+                        self.ride_bindings.append((p, key, "bool", fk, label))
+                        controls.append(cb)
+                    elif isinstance(val, int):
+                        controls.append(self.bind_field(fk, label, val, width=145))
+                        self.ride_bindings.append((p, key, "int", fk, label))
+                    elif isinstance(val, float):
+                        controls.append(self.bind_field(fk, label, val, width=145))
+                        self.ride_bindings.append((p, key, "float", fk, label))
+                ride_controls.append(_selectable_panel(
+                    ft.Column(
+                        spacing=8,
+                        controls=[
+                            ft.Text(
+                                f"马匹 #{pi + 1} {p.get('Name', '')} · MasterId {p.get('FieldAnimalMasterId', 0)}",
+                                size=13,
+                                weight=ft.FontWeight.W_600,
+                            ),
+                            wrap_row(controls) if controls else ft.Text("该条目没有可编辑的标量字段", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+                        ],
+                    ),
+                    padding=12,
+                ))
+        else:
+            ride_controls.append(_empty_placeholder(
+                ft.Icons.PETS,
+                "当前存档没有可骑乘动物数据",
+                "RideableAnimalData.Parameters 为空（尚未获得马匹或该版本不在此字段保存）。",
+            ))
+        ride_box = section("可骑乘动物 (RideableAnimalData)", ride_controls, icon=ft.Icons.PETS)
+
+        body = ft.Column(
+            expand=True,
+            scroll=ft.ScrollMode.AUTO,
+            spacing=12,
+            controls=[top_bar, hint, barn_box, ride_box],
+        )
+        self.view = ft.Container(expand=True, padding=12, content=body)
+
+    # ---------- 畜舍工具 ----------
+    @staticmethod
+    def _barn_animal_count(barn):
+        arr = barn.get("AnimalContainers")
+        if isinstance(arr, list):
+            return sum(1 for x in arr if isinstance(x, str) and x)
+        return 0
+
+    @staticmethod
+    def _barn_feed_total(barn):
+        boxes = barn.get("FeedBoxContainers")
+        if not isinstance(boxes, list):
+            return 0
+        total = 0
+        for b in boxes:
+            if isinstance(b, dict):
+                try:
+                    total += int(b.get("FeedCount", 0) or 0)
+                except Exception:
+                    pass
+        return total
+
+    def _record_by_bi(self, bi):
+        for rec in self.records:
+            if rec["bi"] == bi:
+                return rec
+        return None
+
+    def _rebuild_barn_rows(self):
+        for rec in self.records:
+            bi = rec["bi"]
+            refs = self.barn_rows.get(bi)
+            if not refs:
+                continue
+            refs["row"].bgcolor = ft.Colors.SECONDARY_CONTAINER if bi == self.barn_selected else None
+            refs["animal"].value = str(self._barn_animal_count(rec["obj"]))
+            refs["feed"].value = str(self._barn_feed_total(rec["obj"]))
+
+    def _barn_dirty(self, rec):
+        obj = rec["obj"]
+        for box, fk in rec["feed"]:
+            if (self.field_value(fk) or "").strip() != str(box.get("FeedCount", 0)):
+                return True
+        for egg, specs in rec["eggs"]:
+            for field, fk in specs.items():
+                if (self.field_value(fk) or "").strip() != str(egg.get(field, 0)):
+                    return True
+        for _obj, field, fk, _cb in rec["bools"]:
+            if bool(self.bool_values.get(fk, False)) != bool(obj.get(field, False)):
+                return True
+        return False
+
+    def _refresh_barn_dirty(self, rec):
+        dirty = self._barn_dirty(rec)
+        rec["dirty_text"].value = "● 有未应用的修改" if dirty else "已与存档一致"
+        rec["dirty_text"].color = ft.Colors.ERROR if dirty else ft.Colors.ON_SURFACE_VARIANT
+        rec["apply_btn"].disabled = not dirty
+        try:
+            rec["dirty_text"].update()
+            rec["apply_btn"].update()
+        except Exception:
+            pass
+
+    def _populate_barn(self, rec):
+        obj = rec["obj"]
+        for box, fk in rec["feed"]:
+            self.set_field_value(fk, box.get("FeedCount", 0))
+        for egg, specs in rec["eggs"]:
+            for field, fk in specs.items():
+                self.set_field_value(fk, egg.get(field, 0))
+        for _o, field, fk, cb in rec["bools"]:
+            val = bool(obj.get(field, False))
+            self.bool_values[fk] = val
+            if cb is not None:
+                cb.value = val
+
+    def _apply_barn(self, rec, notify=False, silent=False):
+        obj = rec["obj"]
+        feed_vals = []
+        for box, fk in rec["feed"]:
+            val = _parse_value(self.field_value(fk), "int", f"{self.filename} 畜舍#{rec['bi'] + 1} FeedCount")
+            if val < 0:
+                raise ValueError(f"畜舍#{rec['bi'] + 1} 的 FeedCount 不能为负数")
+            feed_vals.append((box, val))
+        egg_vals = []
+        for egg, specs in rec["eggs"]:
+            for field, fk in specs.items():
+                val = _parse_value(self.field_value(fk), "int", f"{self.filename} 畜舍#{rec['bi'] + 1} 产品 {field}")
+                if field in ("ItemId", "Count") and val < 0:
+                    raise ValueError(f"畜舍#{rec['bi'] + 1} 产品 {field} 不能为负数")
+                if field == "Quality" and val < 0:
+                    raise ValueError(f"畜舍#{rec['bi'] + 1} 产品 Quality 不能为负数")
+                egg_vals.append((egg, field, val))
+        bool_vals = []
+        for _o, field, fk, _cb in rec["bools"]:
+            bool_vals.append((field, bool(self.bool_values.get(fk, False))))
+        for box, val in feed_vals:
+            box["FeedCount"] = val
+        for egg, field, val in egg_vals:
+            egg[field] = val
+        for field, val in bool_vals:
+            obj[field] = val
+        self._rebuild_barn_rows()
+        self._refresh_barn_dirty(rec)
+        if notify and not silent:
+            self.page.update()
+            self.app.set_status(
+                f"{self.filename}: 已修改畜舍 #{rec['bi'] + 1}（上方饲料合计 {self._barn_feed_total(obj)}，尚未保存到磁盘）"
+            )
+
+    def _apply_barn_safe(self, rec, event=None):
+        try:
+            self._apply_barn(rec, notify=True)
+        except ValueError as exc:
+            self.app.show_message("输入错误", str(exc), error=True)
+
+    def _revert_barn(self, rec, event=None):
+        self._populate_barn(rec)
+        self._refresh_barn_dirty(rec)
+        self.page.update()
+        self.app.set_status(f"{self.filename}: 已还原畜舍 #{rec['bi'] + 1} 的输入")
+
+    def _select_barn_idx(self, idx, refresh=True):
+        rec = self._record_by_bi(idx)
+        if rec is None:
+            return
+        self.barn_selected = idx
+        for other in self.records:
+            other["panel"].visible = (other["bi"] == idx)
+            if other["bi"] == idx:
+                self._populate_barn(other)
+                self._refresh_barn_dirty(other)
+        if self.barn_placeholder is not None:
+            self.barn_placeholder.visible = False
+        self._rebuild_barn_rows()
+        if refresh:
+            self.page.update()
+
+    def _on_barn_row_click(self, event):
+        bi = event.control.data
+        if bi == self.barn_selected:
+            return
+        current = self._record_by_bi(self.barn_selected) if self.barn_selected is not None else None
+        if current is not None and self._barn_dirty(current):
+            try:
+                self._apply_barn(current, notify=False, silent=True)
+            except ValueError as exc:
+                self.app.show_message("输入错误", str(exc), error=True)
+                return
+        self._select_barn_idx(bi)
+
+    def _after_field_change(self, key):
+        if key.startswith("barn."):
+            try:
+                bi = int(key.split(".")[1])
+            except Exception:
+                return
+            rec = self._record_by_bi(bi)
+            if rec is not None:
+                self._refresh_barn_dirty(rec)
+
+    def _after_checkbox_change(self, key):
+        if key.startswith("barn."):
+            self._after_field_change(key)
+
+    # ---------- 可骑乘动物绑定 ----------
+    def _refresh_ride_names(self):
+        # 若 Parameters 中有 Name 以外的字段，标签已直接显示原始字段名；此处无需额外处理
+        pass
+
+    def collect(self):
+        for rec in self.records:
+            if self._barn_dirty(rec):
+                self._apply_barn(rec, notify=False, silent=True)
+        for param, key, typ, fk, label in self.ride_bindings:
+            if typ == "bool":
+                param[key] = bool(self.bool_values.get(fk, False))
+                continue
+            raw = (self.field_value(fk) or "").strip()
+            if typ == "int":
+                try:
+                    param[key] = int(raw)
+                except Exception:
+                    raise ValueError(f"{self.filename} 马匹字段“{label}”必须是整数")
+            elif typ == "float":
+                try:
+                    param[key] = float(raw)
+                except Exception:
+                    raise ValueError(f"{self.filename} 马匹字段“{label}”必须是数字")
+
+
+# ---------------------------------------------------------------------------
+# 场景物件编辑器（FieldSaveDatas.GeneralObjectSaveData）
+# ---------------------------------------------------------------------------
+
+class GeneralObjectEditor(FieldBinder):
+    FIELDS = [
+        ("ObjectId", "ObjectId 物件ID", 140, "int"),
+        ("LayerId", "LayerId 层ID", 130, "int"),
+        ("GroupId", "GroupId 分组", 110, "int"),
+        ("GridType", "GridType 网格类型", 140, "int"),
+        ("HP", "HP 耐久/数量", 130, "int"),
+        ("AccessableToolType", "AccessableToolType 可用工具", 210, "int"),
+        ("ObjectRotation", "ObjectRotation 旋转角度", 170, "float"),
+    ]
+
+    def __init__(self, app, filename, user):
+        self._init_binder()
+        self.app = app
+        self.page = app.page
+        self.filename = filename
+        self.user = user if isinstance(user, dict) else {}
+        field_datas = self.user.get("FieldSaveDatas")
+        self.field_datas = field_datas if isinstance(field_datas, list) else []
+        self.states = []
+        self.state_by_field = {}
+        self.selected_state_idx = None
+        self.selected_obj_idx = None
+        self.row_controls = {}
+        self.obj_fields = {}
+        self._query = ""
+        self._load_states()
+        self._build()
+        if self.states:
+            self._select_field_index(0, refresh=False)
+            self._rebuild_rows()
+            self._refresh_dirty_ui()
+        else:
+            self._rebuild_rows()
+
+    def _load_states(self):
+        for entry in self.field_datas:
+            if not isinstance(entry, dict):
+                continue
+            raw = entry.get("GeneralObjectSaveData")
+            if not isinstance(raw, list) or len(raw) <= 40:
+                continue
+            try:
+                obj = decode_field_blob(raw)
+            except Exception:
+                continue
+            arr = obj.get("GeneralObjectSaveDatas") if isinstance(obj, dict) else None
+            if not isinstance(arr, list):
+                continue
+            st = {
+                "field_id": entry.get("FieldId", 0),
+                "entry": entry,
+                "obj": obj,
+                "list": arr,
+                "orig": canonical_json(obj),
+            }
+            self.state_by_field[st["field_id"]] = len(self.states)
+            self.states.append(st)
+            if not arr:
+                continue
+
+    def _build(self):
+        top_bar = ft.Row(
+            spacing=10,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                ft.Icon(ft.Icons.FOREST, color=ft.Colors.PRIMARY, size=20),
+                ft.Text("场景物件", size=16, weight=ft.FontWeight.BOLD),
+                ft.Text("FieldSaveDatas.GeneralObjectSaveData", size=13, color=ft.Colors.ON_SURFACE_VARIANT),
+            ],
+        )
+        hint = _hint_card(
+            "GeneralObjectSaveDatas 保存场景中的石头/树木/杂草/设施等物件（ObjectId、LayerId、Position、Rotation、HP）。"
+            "可修改单个物件属性，也可删除物件（删除前会二次确认）；不熟悉 ObjectId 时请先备份再操作。"
+        )
+
+        # 区域选择 + 搜索
+        if self.states:
+            options = []
+            for st in self.states:
+                fid = st["field_id"]
+                n = len(st["list"])
+                label = f"FieldId {fid} · {n} 个物件"
+                if fid == 1:
+                    label += "（农场主区域）"
+                options.append(ft.dropdown.Option(key=str(fid), text=label))
+            self.field_dd = ft.Dropdown(
+                label="选择区域 FieldId",
+                width=280,
+                options=options,
+                value=str(self.states[0]["field_id"]),
+                on_select=self._on_field_select,
+            )
+            self.search_field = ft.TextField(
+                hint_text="按 ObjectId 筛选",
+                prefix_icon=ft.Icons.SEARCH,
+                width=170,
+                dense=True,
+                text_size=13,
+                on_change=self._on_search_change,
+            )
+            toolbar = ft.Row(
+                spacing=10,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[self.field_dd, self.search_field, ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT)],
+            )
+        else:
+            self.field_dd = None
+            self.search_field = None
+            toolbar = ft.Row(controls=[ft.Text("当前存档没有 GeneralObject 数据", size=12, color=ft.Colors.ON_SURFACE_VARIANT)])
+
+        header_row = ft.Container(
+            padding=ft.Padding.symmetric(horizontal=8, vertical=6),
+            bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+            content=ft.Row(
+                spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Text("#", width=42, size=12, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT),
+                    ft.Text("ObjectId", width=80, size=12, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT),
+                    ft.Text("LayerId", width=76, size=12, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT),
+                    ft.Text("坐标 (x, z)", width=150, size=12, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT),
+                    ft.Text("HP", width=45, size=12, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT, text_align=ft.TextAlign.RIGHT),
+                ],
+            ),
+        )
+        self.list_view = ft.ListView(expand=True, spacing=2, padding=4)
+        table = ft.Container(
+            expand=True,
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+            border_radius=8,
+            clip_behavior=ft.ClipBehavior.HARD_EDGE,
+            content=ft.Column(
+                expand=True,
+                spacing=0,
+                controls=[
+                    header_row,
+                    ft.Divider(height=1, thickness=1, color=ft.Colors.OUTLINE_VARIANT),
+                    self.list_view,
+                ],
+            ),
+        )
+
+        self.detail_title = ft.Text("请选择物件", size=15, weight=ft.FontWeight.BOLD)
+        self.detail_sub = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+        controls = []
+        for field, label, width, typ in self.FIELDS:
+            tf = self.bind_field(f"obj.{field}", label, 0, width=width)
+            self.obj_fields[field] = (tf, typ)
+            controls.append(tf)
+        for field, label, width in (
+            ("x", "Position.x", 130),
+            ("y", "Position.y", 130),
+            ("z", "Position.z", 130),
+        ):
+            tf = self.bind_field(f"obj.pos.{field}", label, 0, width=width)
+            self.obj_fields[f"pos.{field}"] = (tf, "float")
+            controls.append(tf)
+        self.guid_text = ft.Text("", size=11, color=ft.Colors.ON_SURFACE_VARIANT, selectable=True)
+        self.dirty_text = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+        self.apply_btn = ft.FilledButton(content="应用修改", icon=ft.Icons.CHECK, on_click=self._apply_selected)
+        self.revert_btn = ft.OutlinedButton(content="还原输入", icon=ft.Icons.UNDO, on_click=self._revert_selected)
+        self.delete_btn = ft.OutlinedButton(content="删除此物件", icon=ft.Icons.DELETE_OUTLINE, on_click=self._delete_selected)
+        self.delete_same_btn = ft.OutlinedButton(content="删除同 ObjectId 全部", icon=ft.Icons.DELETE_SWEEP, on_click=self._delete_same_object_id)
+        self.detail_placeholder = _empty_placeholder(
+            ft.Icons.TOUCH_APP,
+            "从左侧选择一个物件",
+            "可编辑 ObjectId、LayerId、位置、旋转、HP 等；切换物件会自动应用已修改输入。",
+        )
+        self.detail_body = ft.Column(
+            visible=False,
+            spacing=10,
+            controls=[
+                ft.Column(spacing=2, controls=[self.detail_title, self.detail_sub]),
+                wrap_row(controls),
+                self.guid_text,
+                wrap_row([self.apply_btn, self.revert_btn, self.dirty_text]),
+                wrap_row([self.delete_btn, self.delete_same_btn]),
+            ],
+        )
+        detail_host = _selectable_panel(
+            ft.Column(spacing=10, controls=[self.detail_placeholder, self.detail_body]),
+            padding=12,
+        )
+        right = ft.Container(
+            width=450,
+            content=ft.Column(
+                expand=True,
+                scroll=ft.ScrollMode.AUTO,
+                spacing=12,
+                controls=[detail_host],
+            ),
+        )
+        main = ft.Row(
+            expand=True,
+            spacing=12,
+            vertical_alignment=ft.CrossAxisAlignment.STRETCH,
+            controls=[
+                ft.Column(expand=True, spacing=8, controls=[toolbar, table]),
+                right,
+            ],
+        )
+        body = ft.Column(
+            expand=True,
+            spacing=10,
+            controls=[top_bar, hint, main],
+        )
+        self.view = ft.Container(expand=True, padding=12, content=body)
+
+    # ---------- 状态 / 列表 ----------
+    def _current_state(self):
+        if self.selected_state_idx is None or not (0 <= self.selected_state_idx < len(self.states)):
+            return None
+        return self.states[self.selected_state_idx]
+
+    def _current_obj(self):
+        st = self._current_state()
+        if st is None or self.selected_obj_idx is None:
+            return None
+        if not (0 <= self.selected_obj_idx < len(st["list"])):
+            return None
+        return st["list"][self.selected_obj_idx]
+
+    def _matching_indices(self):
+        st = self._current_state()
+        if st is None:
+            return []
+        q = (self._query or "").strip().lower()
+        out = []
+        for i, obj in enumerate(st["list"]):
+            if not isinstance(obj, dict):
+                continue
+            if q and q not in str(obj.get("ObjectId", "")).lower():
+                continue
+            out.append(i)
+        return out
+
+    def _rebuild_rows(self):
+        self.row_controls = {}
+        rows = []
+        st = self._current_state()
+        if st is not None:
+            for i in self._matching_indices():
+                obj = st["list"][i]
+                pos = obj.get("Position") if isinstance(obj.get("Position"), dict) else {}
+                idx_txt = ft.Text(str(i), width=42, size=12, color=ft.Colors.ON_SURFACE_VARIANT, font_family="Menlo")
+                oid_txt = ft.Text(str(obj.get("ObjectId", 0)), width=80, size=13, font_family="Menlo")
+                layer_txt = ft.Text(str(obj.get("LayerId", 0)), width=76, size=13, font_family="Menlo")
+                pos_txt = ft.Text(
+                    f"{pos.get('x', 0):.1f}, {pos.get('z', 0):.1f}",
+                    width=150,
+                    size=12,
+                    color=ft.Colors.ON_SURFACE_VARIANT,
+                )
+                hp_txt = ft.Text(str(obj.get("HP", 0)), width=45, size=13, text_align=ft.TextAlign.RIGHT)
+                row = ft.Container(
+                    data=i,
+                    padding=ft.Padding.symmetric(horizontal=8, vertical=5),
+                    border_radius=6,
+                    bgcolor=ft.Colors.SECONDARY_CONTAINER if i == self.selected_obj_idx else None,
+                    on_click=self._on_row_click,
+                    content=ft.Row(
+                        spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[idx_txt, oid_txt, layer_txt, pos_txt, hp_txt],
+                    ),
+                )
+                self.row_controls[i] = {
+                    "row": row, "obj": oid_txt, "layer": layer_txt, "pos": pos_txt, "hp": hp_txt,
+                }
+                rows.append(row)
+        if not rows:
+            rows = [_empty_placeholder(
+                ft.Icons.FOREST,
+                "没有匹配的物件",
+                "调整 ObjectId 筛选或切换其他区域。",
+            )]
+        self.list_view.controls = rows
+
+    def _refresh_row(self, idx):
+        refs = self.row_controls.get(idx)
+        st = self._current_state()
+        if refs is None or st is None or not (0 <= idx < len(st["list"])):
+            return
+        obj = st["list"][idx]
+        pos = obj.get("Position") if isinstance(obj.get("Position"), dict) else {}
+        refs["obj"].value = str(obj.get("ObjectId", 0))
+        refs["layer"].value = str(obj.get("LayerId", 0))
+        refs["pos"].value = f"{pos.get('x', 0):.1f}, {pos.get('z', 0):.1f}"
+        refs["hp"].value = str(obj.get("HP", 0))
+
+    def _on_row_click(self, event):
+        self._request_select(event.control.data)
+
+    def _on_search_change(self, event):
+        self._query = _event_text(event)
+        self._rebuild_rows()
+        self.page.update()
+
+    def _on_field_select(self, event):
+        val = _event_text(event)
+        if not val and event is not None:
+            val = getattr(getattr(event, "control", None), "value", "") or ""
+        try:
+            fid = int(str(val))
+        except Exception:
+            return
+        idx = self.state_by_field.get(fid)
+        if idx is None or idx == self.selected_state_idx:
+            return
+        if self.selected_obj_idx is not None and self._is_dirty():
+            try:
+                self._apply_selected_internal(silent=True)
+            except ValueError as exc:
+                self.app.show_message("输入错误", str(exc), error=True)
+                return
+        self._select_field_index(idx)
+
+    def _select_field_index(self, idx, refresh=True):
+        if not (0 <= idx < len(self.states)):
+            return
+        self.selected_state_idx = idx
+        self.selected_obj_idx = None
+        st = self.states[idx]
+        if self.field_dd is not None:
+            self.field_dd.value = str(st["field_id"])
+        self._query = ""
+        if self.search_field is not None:
+            self.search_field.value = ""
+        self.detail_placeholder.visible = True
+        self.detail_body.visible = False
+        self._rebuild_rows()
+        if refresh:
+            self.page.update()
+
+    # ---------- 选中与表单 ----------
+    def _is_dirty(self):
+        obj = self._current_obj()
+        if not isinstance(obj, dict):
+            return False
+        for field, _label, _width, typ in self.FIELDS:
+            fk = f"obj.{field}"
+            if (self.field_value(fk) or "").strip() != str(obj.get(field, 0)):
+                return True
+        pos = obj.get("Position") if isinstance(obj.get("Position"), dict) else {}
+        for field in ("x", "y", "z"):
+            fk = f"obj.pos.{field}"
+            if (self.field_value(fk) or "").strip() != str(pos.get(field, 0)):
+                return True
+        return False
+
+    def _refresh_dirty_ui(self):
+        if self.selected_obj_idx is None:
+            self.dirty_text.value = ""
+            self.apply_btn.disabled = True
+            return
+        dirty = self._is_dirty()
+        self.dirty_text.value = "● 有未应用的修改" if dirty else "已与存档一致"
+        self.dirty_text.color = ft.Colors.ERROR if dirty else ft.Colors.ON_SURFACE_VARIANT
+        self.apply_btn.disabled = not dirty
+
+    def _after_field_change(self, key):
+        if key.startswith("obj."):
+            self._refresh_dirty_ui()
+            try:
+                self.dirty_text.update()
+                self.apply_btn.update()
+            except Exception:
+                pass
+
+    def _populate(self, obj):
+        for field, _label, _width, _typ in self.FIELDS:
+            self.set_field_value(f"obj.{field}", obj.get(field, 0))
+        pos = obj.get("Position") if isinstance(obj.get("Position"), dict) else {}
+        for field in ("x", "y", "z"):
+            self.set_field_value(f"obj.pos.{field}", pos.get(field, 0))
+        st = self._current_state()
+        self.detail_title.value = f"ObjectId {obj.get('ObjectId', 0)} · LayerId {obj.get('LayerId', 0)}"
+        self.detail_sub.value = f"FieldId {st.get('field_id', 0) if st else ''} · 第 {self.selected_obj_idx + 1} 项"
+        self.guid_text.value = f"Guid：{obj.get('Guid', '')}　ParentGuid：{obj.get('ParentGuid', '')}"
+
+    def _select_obj_index(self, idx, refresh=True):
+        st = self._current_state()
+        if st is None or not (0 <= idx < len(st["list"])):
+            return
+        prev = self.selected_obj_idx
+        if prev is not None and prev in self.row_controls:
+            self.row_controls[prev]["row"].bgcolor = None
+        self.selected_obj_idx = idx
+        if idx in self.row_controls:
+            self.row_controls[idx]["row"].bgcolor = ft.Colors.SECONDARY_CONTAINER
+        self.detail_placeholder.visible = False
+        self.detail_body.visible = True
+        self._populate(st["list"][idx])
+        self._refresh_dirty_ui()
+        if refresh:
+            self.page.update()
+
+    def _request_select(self, idx):
+        if idx == self.selected_obj_idx:
+            return
+        if self.selected_obj_idx is not None and self._is_dirty():
+            try:
+                self._apply_selected_internal(silent=True)
+            except ValueError as exc:
+                self.app.show_message("输入错误", str(exc), error=True)
+                return
+        self._select_obj_index(idx)
+
+    def _apply_selected_internal(self, silent=False):
+        obj = self._current_obj()
+        if obj is None:
+            return
+        st = self._current_state()
+        values = {}
+        for field, _label, _width, typ in self.FIELDS:
+            val = _parse_value(self.field_value(f"obj.{field}"), typ, f"{self.filename} {field}")
+            if field in ("ObjectId",) and val <= 0:
+                raise ValueError("ObjectId 必须大于 0")
+            if field in ("LayerId", "GroupId", "GridType", "HP", "AccessableToolType") and val < 0:
+                raise ValueError(f"{field} 不能为负数")
+            values[field] = val
+        pos_vals = {}
+        for field in ("x", "y", "z"):
+            pos_vals[field] = _parse_value(self.field_value(f"obj.pos.{field}"), "float", f"{self.filename} Position.{field}")
+        obj.update(values)
+        if not isinstance(obj.get("Position"), dict):
+            obj["Position"] = {}
+        obj["Position"].update(pos_vals)
+        if self.selected_obj_idx is not None:
+            self._refresh_row(self.selected_obj_idx)
+        self._populate(obj)
+        self._refresh_dirty_ui()
+        if not silent:
+            self.page.update()
+            self.app.set_status(
+                f"{self.filename}: 已修改 FieldId {st.get('field_id', 0) if st else ''} 物件 ObjectId {obj.get('ObjectId', 0)}（尚未保存到磁盘）"
+            )
+
+    def _apply_selected(self, event=None):
+        if self.selected_obj_idx is None:
+            self.app.show_message("提示", "请先在左侧列表选择一个物件")
+            return
+        try:
+            self._apply_selected_internal(silent=False)
+        except ValueError as exc:
+            self.app.show_message("输入错误", str(exc), error=True)
+
+    def _revert_selected(self, event=None):
+        obj = self._current_obj()
+        if obj is None:
+            self.app.show_message("提示", "请先在左侧列表选择一个物件")
+            return
+        self._populate(obj)
+        self._refresh_dirty_ui()
+        self.page.update()
+        self.app.set_status(f"{self.filename}: 已还原物件 ObjectId {obj.get('ObjectId', 0)} 的输入")
+
+    # ---------- 删除 ----------
+    def _delete_at_indices(self, indices):
+        st = self._current_state()
+        if st is None or not indices:
+            return
+        idx_set = set(indices)
+        st["list"][:] = [o for i, o in enumerate(st["list"]) if i not in idx_set]
+        self.selected_obj_idx = None
+        self.detail_placeholder.visible = True
+        self.detail_body.visible = False
+        if self.field_dd is not None and st["field_id"] in self.state_by_field:
+            # 刷新下拉标签
+            try:
+                option = next((o for o in self.field_dd.options if o.key == str(st["field_id"])), None)
+                if option is not None:
+                    prefix = f"FieldId {st['field_id']} · {len(st['list'])} 个物件"
+                    if st["field_id"] == 1:
+                        prefix += "（农场主区域）"
+                    option.text = prefix
+            except Exception:
+                pass
+        self._rebuild_rows()
+        self.page.update()
+        self.app.set_status(
+            f"{self.filename}: 已删除 FieldId {st['field_id']} 的 {len(indices)} 个物件（尚未保存到磁盘）"
+        )
+
+    def _delete_selected(self, event=None):
+        obj = self._current_obj()
+        st = self._current_state()
+        if obj is None or st is None:
+            self.app.show_message("提示", "请先在左侧列表选择一个物件")
+            return
+        idx = self.selected_obj_idx
+        oid = obj.get("ObjectId", 0)
+        self.app.confirm(
+            "确认删除物件",
+            f"确定要删除 FieldId {st['field_id']} 中的物件 #{idx + 1}（ObjectId {oid}）吗？\n"
+            "删除只会在点击顶部“保存修改”后写入存档，请确保已备份。",
+            lambda: self._delete_at_indices([idx]),
+            confirm_text="删除",
+        )
+
+    def _delete_same_object_id(self, event=None):
+        obj = self._current_obj()
+        st = self._current_state()
+        if obj is None or st is None:
+            self.app.show_message("提示", "请先在左侧列表选择一个物件")
+            return
+        target = obj.get("ObjectId")
+        indices = [i for i, o in enumerate(st["list"]) if isinstance(o, dict) and o.get("ObjectId") == target]
+        self.app.confirm(
+            "确认批量删除物件",
+            f"确定要删除 FieldId {st['field_id']} 中全部 {len(indices)} 个 ObjectId={target} 的物件吗？\n"
+            "请确认该 ObjectId 不是必需设施；删除在保存后生效。",
+            lambda: self._delete_at_indices(indices),
+            confirm_text="删除全部",
+        )
+
+    def collect(self):
+        if self.selected_obj_idx is not None and self._is_dirty():
+            self._apply_selected_internal(silent=True)
+        for st in self.states:
+            if canonical_json(st["obj"]) != st["orig"]:
+                st["entry"]["GeneralObjectSaveData"] = encode_field_blob(st["obj"])
+                st["orig"] = canonical_json(st["obj"])
+
+
+# ---------------------------------------------------------------------------
 # 单个存档槽（Data0 / Data1 / Data2 / Data3）
 # ---------------------------------------------------------------------------
 
@@ -3821,6 +5450,10 @@ class SlotPanel(FieldBinder):
         self.bag_editor = self.item_editors["BagItemSaveData"]
         self.storage_editor = self.item_editors["HouseStorageSaveData"]
 
+        self.tool_editor = ToolEditor(self.app, self.filename, self.user)
+        tabs_objs.append(ft.Tab(label="工具升级"))
+        contents.append(self.tool_editor.view)
+
         # --- NPC 好感 / 动物 ---
         self.like_editor = LikeabilityEditor(self.app, self.filename, self.user)
         tabs_objs.append(ft.Tab(label="NPC 好感"))
@@ -3830,6 +5463,14 @@ class SlotPanel(FieldBinder):
         tabs_objs.append(ft.Tab(label="动物"))
         contents.append(self.animal_editor.view)
 
+        self.facility_editor = FacilityEditor(self.app, self.filename, self.user)
+        tabs_objs.append(ft.Tab(label="畜舍与马匹"))
+        contents.append(self.facility_editor.view)
+
+        self.sprite_editor = NatureSpriteEditor(self.app, self.filename, self.user)
+        tabs_objs.append(ft.Tab(label="小矮人精灵"))
+        contents.append(self.sprite_editor.view)
+
         self.farm_editor = FarmEditor(self.app, self.filename, self.user)
         tabs_objs.append(ft.Tab(label="农田与环境"))
         contents.append(self.farm_editor.view)
@@ -3837,6 +5478,10 @@ class SlotPanel(FieldBinder):
         self.field_data_editor = FieldDataEditor(self.app, self.filename, self.user)
         tabs_objs.append(ft.Tab(label="田地与作物"))
         contents.append(self.field_data_editor.view)
+
+        self.general_editor = GeneralObjectEditor(self.app, self.filename, self.user)
+        tabs_objs.append(ft.Tab(label="场景物件"))
+        contents.append(self.general_editor.view)
 
         self.recipe_editor = RecipeCollectionEditor(self.app, self.filename, self.user)
         tabs_objs.append(ft.Tab(label="配方与收藏"))
@@ -3880,14 +5525,22 @@ class SlotPanel(FieldBinder):
             self.user["ToolData"]["WateringPotInnerCapacity"] = _parse_value(
                 self.field_value(cap_key), "int", f"{self.filename} 洒水壶容量"
             )
+        if getattr(self, "tool_editor", None) is not None:
+            self.tool_editor.collect()
         if getattr(self, "like_editor", None) is not None:
             self.like_editor.collect()
         if getattr(self, "animal_editor", None) is not None:
             self.animal_editor.collect()
+        if getattr(self, "facility_editor", None) is not None:
+            self.facility_editor.collect()
+        if getattr(self, "sprite_editor", None) is not None:
+            self.sprite_editor.collect()
         if getattr(self, "farm_editor", None) is not None:
             self.farm_editor.collect()
         if getattr(self, "field_data_editor", None) is not None:
             self.field_data_editor.collect()
+        if getattr(self, "general_editor", None) is not None:
+            self.general_editor.collect()
         if getattr(self, "recipe_editor", None) is not None:
             self.recipe_editor.collect()
         if getattr(self, "festival_editor", None) is not None:
